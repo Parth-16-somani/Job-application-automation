@@ -1,0 +1,565 @@
+{
+  "id": "jaSetupSheet0001",
+  "name": "00 · Setup & Health Check",
+  "active": false,
+  "nodes": [
+    {
+      "id": "c33d9abc-4058-4f87-a165-40d9f46cb620",
+      "name": "Run Setup",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "bfd6af5d-2b85-45dc-ab06-cf7b5a2ebff1",
+      "name": "Load Setup Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Load Setup Config — the IDs and LLM settings the setup check needs.\n// ---- Shared settings reader (inlined at build time) ----\n// Settings come from environment variables ($env). Where $env is blocked\n// (n8n Cloud, N8N_BLOCK_ENV_ACCESS_IN_NODE=true) n8n Variables ($vars) are used instead.\nfunction readSettings() {\n  let fromEnv = {};\n  try { fromEnv = $env || {}; } catch (e) { fromEnv = {}; }\n  let fromVars = {};\n  try { fromVars = typeof $vars !== 'undefined' && $vars ? $vars : {}; } catch (e) { fromVars = {}; }\n  return { ...fromVars, ...fromEnv };\n}\n// ---- end settings reader ----\nconst env = readSettings();\nconst problems = [];\nconst id = (key) => {\n  const v = String(env[key] || '').trim();\n  if (!/^[A-Za-z0-9_-]{20,}$/.test(v)) problems.push(`${key} is missing or not a valid Google file ID`);\n  return v;\n};\nconst sheetId = id('GOOGLE_SHEET_ID');\nconst masterResumeDocId = id('MASTER_RESUME_DOC_ID');\nconst provider = String(env.LLM_PROVIDER || 'openai').trim();\nif (!['openai', 'gemini'].includes(provider)) problems.push('LLM_PROVIDER must be openai or gemini');\nconst model = provider === 'openai' ? String(env.OPENAI_MODEL || 'gpt-5.6-terra').trim() : String(env.GEMINI_MODEL || 'gemini-3.6-flash').trim();\n\nif (problems.length) throw new Error(`Setup cannot start:\\n- ${problems.join('\\n- ')}`);\nreturn [{ json: { sheetId, masterResumeDocId, provider, model, reasoningEffort: String(env.OPENAI_REASONING_EFFORT || '').trim() || null } }];\n"
+      }
+    },
+    {
+      "id": "8c968e9c-0856-42bb-ad87-79faef630a9c",
+      "name": "Get Spreadsheet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        100
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $json.sheetId + '' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "sheets.properties"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jaCredGSheets001",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "3dd3d326-08b4-4d5f-ad99-5092622d1cf5",
+      "name": "Plan Sheet Tabs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Plan Sheet Tabs — which of the Jobs / Runs / Errors tabs still need to be created.\n// ---- Shared Google Sheets schema (inlined into Code nodes at build time) ----\nconst SHEET_TABS = { jobs: 'Jobs', runs: 'Runs', errors: 'Errors' };\n\nconst JOB_HEADERS = [\n  'Job ID', 'Date Found', 'Title', 'Company', 'Location', 'Workplace', 'Seniority',\n  'Employment Type', 'Posted On', 'Applicants', 'Match Score', 'Status', 'Resume URL',\n  'ATS Score', 'Matched Skills', 'Missing Skills', 'Job URL', 'Apply URL', 'Salary',\n  'Notes', 'Run ID', 'Applied On', 'Follow-up Date',\n];\n\nconst RUN_HEADERS = [\n  'Run ID', 'Started At', 'Finished At', 'Duration (s)', 'Result', 'Jobs Scraped',\n  'Already Tracked', 'Ineligible', 'Below Threshold', 'Qualified', 'Resumes Created',\n  'Resume Failures', 'Shortlisted', 'Apify Run ID', 'LLM', 'n8n Execution ID',\n];\n\nconst ERROR_HEADERS = [\n  'Timestamp', 'Workflow', 'Execution ID', 'Execution URL', 'Failed Node', 'Mode', 'Error Message', 'Details',\n];\n\n// Values offered in the Status dropdown (the pipeline writes the first three).\nconst JOB_STATUSES = [\n  'Resume Ready', 'Shortlisted', 'Resume Failed', 'Applied', 'Interviewing',\n  'Offer', 'Rejected', 'Not Interested',\n];\n\n/** Prevent formula injection: scraped text starting with = + - @ is stored as plain text. */\nfunction sheetSafe(value) {\n  if (value === null || value === undefined) return '';\n  if (typeof value === 'number' || typeof value === 'boolean') return value;\n  const s = String(value).replace(/\\s+/g, ' ').trim().slice(0, 45000);\n  return /^[=+\\-@]/.test(s) ? `'${s}` : s;\n}\n// ---- end shared sheet schema ----\nconst existing = new Set(($input.first().json.sheets || []).map((s) => s.properties.title));\nconst missing = Object.values(SHEET_TABS).filter((t) => !existing.has(t));\nconst requests = missing.map((title) => ({ addSheet: { properties: { title, gridProperties: { frozenRowCount: 1 } } } }));\nreturn [{ json: { missing, needsTabs: missing.length > 0, requests } }];\n"
+      }
+    },
+    {
+      "id": "86e1a1de-2570-4b8a-a432-090ba41a6c7c",
+      "name": "Tabs Missing?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "48a4c361-f7c7-4982-a765-64079290076d",
+              "leftValue": "={{ $json.needsTabs }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "eb5cf1cf-0db0-4f38-a6a0-f852eaa95b4e",
+      "name": "Create Missing Tabs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Load Setup Config').first().json.sheetId + ':batchUpdate' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ requests: $json.requests }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jaCredGSheets001",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "d0759eb8-80fc-45ce-a996-ba4f681438ca",
+      "name": "Refresh Spreadsheet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Load Setup Config').first().json.sheetId + '' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "sheets.properties"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jaCredGSheets001",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "executeOnce": true
+    },
+    {
+      "id": "79172d2d-6e2f-4e6d-a7f2-6d8b833446e3",
+      "name": "Build Header & Format Requests",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Build Header & Format Requests — header rows, frozen/bold headers, a Status\n// dropdown and colour coding on the Jobs tab. Safe to run repeatedly.\n// ---- Shared Google Sheets schema (inlined into Code nodes at build time) ----\nconst SHEET_TABS = { jobs: 'Jobs', runs: 'Runs', errors: 'Errors' };\n\nconst JOB_HEADERS = [\n  'Job ID', 'Date Found', 'Title', 'Company', 'Location', 'Workplace', 'Seniority',\n  'Employment Type', 'Posted On', 'Applicants', 'Match Score', 'Status', 'Resume URL',\n  'ATS Score', 'Matched Skills', 'Missing Skills', 'Job URL', 'Apply URL', 'Salary',\n  'Notes', 'Run ID', 'Applied On', 'Follow-up Date',\n];\n\nconst RUN_HEADERS = [\n  'Run ID', 'Started At', 'Finished At', 'Duration (s)', 'Result', 'Jobs Scraped',\n  'Already Tracked', 'Ineligible', 'Below Threshold', 'Qualified', 'Resumes Created',\n  'Resume Failures', 'Shortlisted', 'Apify Run ID', 'LLM', 'n8n Execution ID',\n];\n\nconst ERROR_HEADERS = [\n  'Timestamp', 'Workflow', 'Execution ID', 'Execution URL', 'Failed Node', 'Mode', 'Error Message', 'Details',\n];\n\n// Values offered in the Status dropdown (the pipeline writes the first three).\nconst JOB_STATUSES = [\n  'Resume Ready', 'Shortlisted', 'Resume Failed', 'Applied', 'Interviewing',\n  'Offer', 'Rejected', 'Not Interested',\n];\n\n/** Prevent formula injection: scraped text starting with = + - @ is stored as plain text. */\nfunction sheetSafe(value) {\n  if (value === null || value === undefined) return '';\n  if (typeof value === 'number' || typeof value === 'boolean') return value;\n  const s = String(value).replace(/\\s+/g, ' ').trim().slice(0, 45000);\n  return /^[=+\\-@]/.test(s) ? `'${s}` : s;\n}\n// ---- end shared sheet schema ----\nconst byTitle = Object.fromEntries(($input.first().json.sheets || []).map((s) => [s.properties.title, s.properties.sheetId]));\nfor (const tab of Object.values(SHEET_TABS)) {\n  if (byTitle[tab] === undefined) throw new Error(`Tab \"${tab}\" was not found after setup`);\n}\n\nconst headerData = [\n  { range: `${SHEET_TABS.jobs}!A1`, values: [JOB_HEADERS] },\n  { range: `${SHEET_TABS.runs}!A1`, values: [RUN_HEADERS] },\n  { range: `${SHEET_TABS.errors}!A1`, values: [ERROR_HEADERS] },\n];\n\nconst jobsId = byTitle[SHEET_TABS.jobs];\nconst statusCol = JOB_HEADERS.indexOf('Status');\nconst scoreCol = JOB_HEADERS.indexOf('Match Score');\nconst requests = [];\n\nfor (const [tab, headers] of [[SHEET_TABS.jobs, JOB_HEADERS], [SHEET_TABS.runs, RUN_HEADERS], [SHEET_TABS.errors, ERROR_HEADERS]]) {\n  const sheetId = byTitle[tab];\n  requests.push({\n    updateSheetProperties: { properties: { sheetId, gridProperties: { frozenRowCount: 1 } }, fields: 'gridProperties.frozenRowCount' },\n  });\n  requests.push({\n    repeatCell: {\n      range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: headers.length },\n      cell: { userEnteredFormat: { textFormat: { bold: true }, backgroundColor: { red: 0.91, green: 0.93, blue: 0.98 } } },\n      fields: 'userEnteredFormat(textFormat,backgroundColor)',\n    },\n  });\n}\n\n// Status dropdown on the Jobs tab (rows 2+).\nrequests.push({\n  setDataValidation: {\n    range: { sheetId: jobsId, startRowIndex: 1, startColumnIndex: statusCol, endColumnIndex: statusCol + 1 },\n    rule: {\n      condition: { type: 'ONE_OF_LIST', values: JOB_STATUSES.map((v) => ({ userEnteredValue: v })) },\n      showCustomUi: true,\n      strict: false,\n    },\n  },\n});\n\n// Highlight strong matches (score >= 75). Added only when the Jobs tab is new,\n// so re-running setup doesn't stack duplicate rules.\nconst plan = $('Plan Sheet Tabs').first().json;\nif (plan.missing.includes(SHEET_TABS.jobs)) requests.push({\n  addConditionalFormatRule: {\n    index: 0,\n    rule: {\n      ranges: [{ sheetId: jobsId, startRowIndex: 1, startColumnIndex: scoreCol, endColumnIndex: scoreCol + 1 }],\n      booleanRule: {\n        condition: { type: 'NUMBER_GREATER_THAN_EQ', values: [{ userEnteredValue: '75' }] },\n        format: { backgroundColor: { red: 0.85, green: 0.94, blue: 0.85 } },\n      },\n    },\n  },\n});\n\nreturn [{ json: { headerData, requests } }];\n"
+      }
+    },
+    {
+      "id": "da4e50e5-17aa-47b6-a342-ebd0cac199f8",
+      "name": "Write Headers",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Load Setup Config').first().json.sheetId + '/values:batchUpdate' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ valueInputOption: 'RAW', data: $json.headerData }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jaCredGSheets001",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "ea6cf9a0-8fd4-4700-aca0-35a71d1238f4",
+      "name": "Apply Formatting",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Load Setup Config').first().json.sheetId + ':batchUpdate' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ requests: $('Build Header & Format Requests').first().json.requests }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jaCredGSheets001",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "ba8dc5ad-72f2-47dd-a193-fdd17d293d40",
+      "name": "Get Master Resume Doc",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        100
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://docs.googleapis.com/v1/documents/' + $('Load Setup Config').first().json.masterResumeDocId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDocsOAuth2Api",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleDocsOAuth2Api": {
+          "id": "jaCredGDocs00001",
+          "name": "Google Docs account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "ff4d5a17-45ef-4c26-a312-26fa700ad5be",
+      "name": "Check Master Resume",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Extract Master Resume — converts the Google Docs API document into plain text.\n// The master resume is the single source of truth the AI is allowed to use.\n\nconst doc = $input.first().json;\nif (!doc || !doc.body || !Array.isArray(doc.body.content)) {\n  throw new Error('Google Docs API returned an unexpected document. Check MASTER_RESUME_DOC_ID and the Google Docs credential.');\n}\n\nconst SECTION_WORDS = /^(summary|profile|professional summary|objective|about me|experience|work experience|professional experience|employment|work history|education|skills|technical skills|core skills|projects|key projects|certifications|certificates|achievements|awards|publications|languages|interests|volunteering)\\s*:?$/i;\n\nconst lines = [];\nconst headingLines = new Set();\n\nfunction readParagraph(paragraph) {\n  const text = (paragraph.elements || [])\n    .map((el) => (el.textRun ? el.textRun.content : ''))\n    .join('')\n    .replace(/\\u000b/g, '\\n') // soft line breaks\n    .replace(/\\s+$/g, '');\n  const style = paragraph.paragraphStyle?.namedStyleType || 'NORMAL_TEXT';\n  const isBullet = !!paragraph.bullet;\n  for (const part of text.split('\\n')) {\n    const line = part.trim();\n    if (!line) continue;\n    if (/^HEADING_|^TITLE|^SUBTITLE/.test(style)) headingLines.add(lines.length);\n    lines.push(isBullet ? `- ${line}` : line);\n  }\n}\n\nfunction walk(content) {\n  for (const el of content || []) {\n    if (el.paragraph) readParagraph(el.paragraph);\n    else if (el.table) {\n      for (const row of el.table.tableRows || []) {\n        for (const cell of row.tableCells || []) walk(cell.content);\n      }\n    } else if (el.tableOfContents) walk(el.tableOfContents.content);\n  }\n}\nwalk(doc.body.content);\n\nconst text = lines.join('\\n');\nif (text.length < 300) {\n  throw new Error(`The master resume document \"${doc.title || ''}\" has only ${text.length} characters of text. Add your full resume to it before running the pipeline.`);\n}\n\n// Header = lines before the first section heading (name + contact details), kept verbatim.\nlet firstSection = lines.findIndex((line, i) => i > 0 && (SECTION_WORDS.test(line.replace(/^- /, '')) || (headingLines.has(i) && i > 0 && SECTION_WORDS.test(line))));\nif (firstSection === -1) firstSection = Math.min(3, lines.length);\nconst header = lines.slice(0, Math.min(firstSection, 4)).map((l) => l.replace(/^- /, ''));\n\nreturn [{ json: { text, header, charCount: text.length, lineCount: lines.length, docTitle: doc.title || '' } }];\n"
+      }
+    },
+    {
+      "id": "4e149a70-4fd8-4c05-a3fa-e7cf34d627e2",
+      "name": "Check Apify Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        100
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.apify.com/v2/users/me",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jaCredApify00001",
+          "name": "Apify API Token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "bb87be3d-b13c-4b58-a260-df48f1be47a6",
+      "name": "Build LLM Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2860,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Build LLM Check — a tiny structured-output request that proves the API key,\n// model name and JSON-schema mode all work before the first real run.\nconst cfg = $('Load Setup Config').first().json;\nreturn [{\n  json: {\n    task: 'setup_check',\n    provider: cfg.provider,\n    model: cfg.model,\n    reasoningEffort: cfg.reasoningEffort,\n    maxOutputTokens: 1000,\n    schemaName: 'setup_check',\n    schema: { type: 'object', additionalProperties: false, required: ['status', 'keywords'], properties: { status: { type: 'string' }, keywords: { type: 'array', items: { type: 'string' } } } },\n    system: 'You return JSON only.',\n    user: 'Return status \"ok\" and three ATS keywords for a \"Software Engineer\" job.',\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "a5bc1ed7-d85a-4b78-ac65-937fef5543e0",
+      "name": "LLM Check",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        3080,
+        100
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "jaLlmGateway0001",
+          "mode": "id"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "74e7983a-d293-4190-a519-e96975010f2e",
+      "name": "Setup Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3300,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Setup Report — summary shown in the n8n execution view.\nconst cfg = $('Load Setup Config').first().json;\nconst plan = $('Plan Sheet Tabs').first().json;\nconst resume = $('Check Master Resume').first().json;\nconst apify = $('Check Apify Token').first().json.data || {};\nconst llm = $input.first().json;\n\nif (llm.data?.status !== 'ok') throw new Error(`LLM check returned an unexpected answer: ${JSON.stringify(llm.data).slice(0, 200)}`);\n\nreturn [{\n  json: {\n    ready: true,\n    sheet: `https://docs.google.com/spreadsheets/d/${cfg.sheetId}/edit`,\n    tabsCreated: plan.missing,\n    masterResume: { title: resume.docTitle, characters: resume.charCount, header: resume.header },\n    apify: { username: apify.username || null, plan: apify.plan?.id || null },\n    llm: { provider: llm.provider, model: llm.model, latencyMs: llm.latencyMs },\n    next: 'Open \"01 · Job Pipeline\", click \"Execute workflow\" for a first run, then activate it for the schedule.',\n  },\n}];\n"
+      }
+    }
+  ],
+  "connections": {
+    "Run Setup": {
+      "main": [
+        [
+          {
+            "node": "Load Setup Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Setup Config": {
+      "main": [
+        [
+          {
+            "node": "Get Spreadsheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Spreadsheet": {
+      "main": [
+        [
+          {
+            "node": "Plan Sheet Tabs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Sheet Tabs": {
+      "main": [
+        [
+          {
+            "node": "Tabs Missing?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tabs Missing?": {
+      "main": [
+        [
+          {
+            "node": "Create Missing Tabs",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Refresh Spreadsheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Missing Tabs": {
+      "main": [
+        [
+          {
+            "node": "Refresh Spreadsheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refresh Spreadsheet": {
+      "main": [
+        [
+          {
+            "node": "Build Header & Format Requests",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Header & Format Requests": {
+      "main": [
+        [
+          {
+            "node": "Write Headers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Headers": {
+      "main": [
+        [
+          {
+            "node": "Apply Formatting",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply Formatting": {
+      "main": [
+        [
+          {
+            "node": "Get Master Resume Doc",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Master Resume Doc": {
+      "main": [
+        [
+          {
+            "node": "Check Master Resume",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Master Resume": {
+      "main": [
+        [
+          {
+            "node": "Check Apify Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Apify Token": {
+      "main": [
+        [
+          {
+            "node": "Build LLM Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build LLM Check": {
+      "main": [
+        [
+          {
+            "node": "LLM Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Check": {
+      "main": [
+        [
+          {
+            "node": "Setup Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "jaErrorHandler01"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Run once after import: creates the Jobs/Runs/Errors tabs with headers, dropdowns and formatting, and verifies Google Docs, Apify and LLM access.",
+    "author": "Parth Somani"
+  },
+  "tags": []
+}

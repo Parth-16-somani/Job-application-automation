@@ -1,0 +1,41 @@
+# Self-hosted n8n for the AI Job Application Automation System.
+#   cp .env.example .env   # fill it in
+#   docker compose up -d   # then open http://localhost:5678
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:${N8N_VERSION:-2.19.5}
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    # Passes every variable from .env into n8n. Code nodes read settings via $env
+    # and credentials resolve API keys with {{ $env.NAME }}, so keys never enter
+    # n8n's database or execution data.
+    env_file:
+      - .env
+    environment:
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      CODE_ENABLE_STDOUT: "true"
+      N8N_LOG_LEVEL: ${N8N_LOG_LEVEL:-info}
+      N8N_RUNNERS_ENABLED: "true"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "336"
+      GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-Asia/Kolkata}
+      TZ: ${GENERIC_TIMEZONE:-Asia/Kolkata}
+      # Google OAuth client for the Sheets & Docs credentials ("Sign in with Google"),
+      # injected via n8n credential overwrites so it never has to be typed into the UI.
+      # See docs/SETUP.md (step 3) for creating the client.
+      CREDENTIALS_OVERWRITE_DATA: >-
+        {"googleSheetsOAuth2Api":{"clientId":"${GOOGLE_CLIENT_ID:?set GOOGLE_CLIENT_ID in .env}","clientSecret":"${GOOGLE_CLIENT_SECRET:?set GOOGLE_CLIENT_SECRET in .env}"},
+        "googleDocsOAuth2Api":{"clientId":"${GOOGLE_CLIENT_ID}","clientSecret":"${GOOGLE_CLIENT_SECRET}"}}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./workflows:/import/workflows:ro
+      - ./n8n:/import/credentials:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  n8n_data:

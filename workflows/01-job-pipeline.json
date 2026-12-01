@@ -1,0 +1,543 @@
+{
+  "id": "jaMainPipeline01",
+  "name": "01 · Job Pipeline (Scheduler)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "a2efb72d-ad3c-4f1a-a64f-0da675226607",
+      "name": "Every Weekday 09:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 1-5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "c341581e-f215-4f75-a0c8-d62269c44983",
+      "name": "Run Manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "6a825872-7cda-4449-aacb-a592df22f52f",
+      "name": "Load Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Load Config — reads settings from environment variables and validates them.\n// Fails fast with a readable list of problems so a misconfigured run never\n// spends Apify or LLM credits. Secrets (API keys) are NOT read here; they live\n// in n8n credentials that reference $env, so they never appear in execution data.\n\n// ---- Shared settings reader (inlined at build time) ----\n// Settings come from environment variables ($env). Where $env is blocked\n// (n8n Cloud, N8N_BLOCK_ENV_ACCESS_IN_NODE=true) n8n Variables ($vars) are used instead.\nfunction readSettings() {\n  let fromEnv = {};\n  try { fromEnv = $env || {}; } catch (e) { fromEnv = {}; }\n  let fromVars = {};\n  try { fromVars = typeof $vars !== 'undefined' && $vars ? $vars : {}; } catch (e) { fromVars = {}; }\n  return { ...fromVars, ...fromEnv };\n}\n// ---- end settings reader ----\nconst env = readSettings();\nconst problems = [];\n\nconst str = (key, fallback = '') => String(env[key] ?? fallback).trim();\nconst list = (key, sep = ',') => str(key).split(sep).map((s) => s.trim()).filter(Boolean);\n\nfunction int(key, fallback, min, max) {\n  const raw = str(key);\n  if (!raw) return fallback;\n  const n = Number(raw);\n  if (!Number.isInteger(n) || n < min || n > max) {\n    problems.push(`${key} must be a whole number between ${min} and ${max} (got \"${raw}\")`);\n    return fallback;\n  }\n  return n;\n}\n\nfunction num(key, fallback, min, max) {\n  const raw = str(key);\n  if (!raw) return fallback;\n  const n = Number(raw);\n  if (!Number.isFinite(n) || n < min || n > max) {\n    problems.push(`${key} must be a number between ${min} and ${max} (got \"${raw}\")`);\n    return fallback;\n  }\n  return n;\n}\n\nfunction oneOf(key, fallback, allowed) {\n  const raw = str(key, fallback);\n  if (!allowed.includes(raw)) {\n    problems.push(`${key} must be one of: ${allowed.join(', ')} (got \"${raw}\")`);\n    return fallback;\n  }\n  return raw;\n}\n\nfunction mapped(key, table) {\n  const values = list(key).map((v) => v.toLowerCase());\n  const unknown = values.filter((v) => !(v in table));\n  if (unknown.length) problems.push(`${key} has unknown value(s): ${unknown.join(', ')}. Allowed: ${Object.keys(table).join(', ')}`);\n  return values.filter((v) => v in table);\n}\n\nfunction googleId(key) {\n  const v = str(key);\n  if (!v) problems.push(`${key} is required`);\n  else if (!/^[A-Za-z0-9_-]{20,}$/.test(v)) problems.push(`${key} does not look like a Google file ID (copy it from the URL: /d/<ID>/edit)`);\n  return v;\n}\n\nconst EXPERIENCE_LEVELS = { internship: '1', entry: '2', associate: '3', 'mid-senior': '4', director: '5', executive: '6' };\nconst WORK_TYPES = { onsite: '1', remote: '2', hybrid: '3' };\nconst DATE_POSTED = { past24h: 'r86400', pastWeek: 'r604800', pastMonth: 'r2592000', any: '' };\n\nconst keywords = list('JOB_KEYWORDS', ';');\nconst locations = list('JOB_LOCATIONS', ';');\nif (!keywords.length) problems.push('JOB_KEYWORDS is required (separate several searches with \";\")');\nif (!locations.length) problems.push('JOB_LOCATIONS is required (separate several locations with \";\")');\nif (keywords.length * Math.max(1, locations.length) > 20) problems.push('JOB_KEYWORDS × JOB_LOCATIONS creates more than 20 searches; narrow it down');\n\nconst requiredSkills = list('REQUIRED_SKILLS');\nif (!requiredSkills.length) problems.push('REQUIRED_SKILLS is required (comma-separated skills you have, used for matching)');\n\nlet inputOverrides = {};\nconst overridesRaw = str('APIFY_INPUT_OVERRIDES');\nif (overridesRaw) {\n  try {\n    inputOverrides = JSON.parse(overridesRaw);\n    if (!inputOverrides || typeof inputOverrides !== 'object' || Array.isArray(inputOverrides)) throw new Error('not an object');\n  } catch (e) {\n    problems.push(`APIFY_INPUT_OVERRIDES must be a JSON object (${e.message})`);\n    inputOverrides = {};\n  }\n}\n\nconst actorId = str('APIFY_ACTOR_ID', 'curious_coder~linkedin-jobs-scraper').replace('/', '~');\nif (!/^[\\w.-]+~[\\w.-]+$/.test(actorId) && !/^[A-Za-z0-9]{17}$/.test(actorId)) {\n  problems.push('APIFY_ACTOR_ID must look like \"username~actor-name\" or an actor ID');\n}\n\nconst provider = oneOf('LLM_PROVIDER', 'openai', ['openai', 'gemini']);\nconst model = provider === 'openai' ? str('OPENAI_MODEL', 'gpt-5.6-terra') : str('GEMINI_MODEL', 'gemini-3.6-flash');\nif (!/^[\\w.:-]+$/.test(model)) problems.push(`Invalid model name \"${model}\"`);\nconst reasoningEffort = str('OPENAI_REASONING_EFFORT');\nif (reasoningEffort && !['none', 'minimal', 'low', 'medium', 'high'].includes(reasoningEffort)) {\n  problems.push('OPENAI_REASONING_EFFORT must be one of none, minimal, low, medium, high (or empty)');\n}\n\nconst datePosted = oneOf('DATE_POSTED', 'pastWeek', Object.keys(DATE_POSTED));\nconst experienceLevels = mapped('EXPERIENCE_LEVELS', EXPERIENCE_LEVELS);\nconst workTypes = mapped('WORK_TYPES', WORK_TYPES);\n\nconst yearsRaw = str('CANDIDATE_YEARS_EXPERIENCE');\nconst candidateYears = yearsRaw === '' ? null : num('CANDIDATE_YEARS_EXPERIENCE', null, 0, 60);\n\nconst config = {\n  runId: `run-${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}-${$execution.id}`,\n  startedAt: new Date().toISOString(),\n  executionId: String($execution.id),\n  candidateName: str('CANDIDATE_NAME', 'Parth Somani'),\n  search: {\n    keywords,\n    locations,\n    datePosted,\n    datePostedParam: DATE_POSTED[datePosted],\n    experienceLevels,\n    experienceParam: experienceLevels.map((l) => EXPERIENCE_LEVELS[l]).join(','),\n    workTypes,\n    workTypeParam: workTypes.map((w) => WORK_TYPES[w]).join(','),\n    maxJobsPerSearch: int('MAX_JOBS_PER_SEARCH', 50, 1, 1000),\n  },\n  apify: {\n    actorId,\n    maxWaitSeconds: int('APIFY_MAX_WAIT_SECONDS', 900, 60, 3600),\n    inputOverrides,\n  },\n  filters: {\n    requiredSkills,\n    preferredSkills: list('PREFERRED_SKILLS'),\n    excludeTitleKeywords: list('EXCLUDE_TITLE_KEYWORDS'),\n    excludeCompanies: list('EXCLUDE_COMPANIES'),\n    candidateYears,\n    yearsTolerance: num('YEARS_TOLERANCE', 1, 0, 10),\n    minMatchScore: int('MIN_MATCH_SCORE', 55, 0, 100),\n    maxResumesPerRun: int('MAX_RESUMES_PER_RUN', 5, 0, 50),\n  },\n  llm: {\n    provider,\n    model,\n    reasoningEffort: reasoningEffort || null,\n    maxOutputTokens: int('LLM_MAX_OUTPUT_TOKENS', 8000, 1000, 64000),\n    maxAttempts: int('RESUME_MAX_ATTEMPTS', 2, 1, 4),\n  },\n  google: {\n    sheetId: googleId('GOOGLE_SHEET_ID'),\n    masterResumeDocId: googleId('MASTER_RESUME_DOC_ID'),\n  },\n};\n\nif (problems.length) {\n  throw new Error(`Configuration error — fix these environment variables and restart n8n:\\n- ${problems.join('\\n- ')}`);\n}\n\nconsole.log(`[job-automation] ${config.runId}: ${keywords.length} keyword(s) × ${locations.length} location(s), provider=${provider}/${model}`);\nreturn [{ json: config }];\n"
+      }
+    },
+    {
+      "id": "c48e9b42-028c-413f-a003-6c08b66bc6f8",
+      "name": "Get Master Resume",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        100
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://docs.googleapis.com/v1/documents/' + $json.google.masterResumeDocId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDocsOAuth2Api",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleDocsOAuth2Api": {
+          "id": "jaCredGDocs00001",
+          "name": "Google Docs account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "3ad2b0a9-5153-4ee8-acfc-46f8ff5d739b",
+      "name": "Extract Master Resume",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Extract Master Resume — converts the Google Docs API document into plain text.\n// The master resume is the single source of truth the AI is allowed to use.\n\nconst doc = $input.first().json;\nif (!doc || !doc.body || !Array.isArray(doc.body.content)) {\n  throw new Error('Google Docs API returned an unexpected document. Check MASTER_RESUME_DOC_ID and the Google Docs credential.');\n}\n\nconst SECTION_WORDS = /^(summary|profile|professional summary|objective|about me|experience|work experience|professional experience|employment|work history|education|skills|technical skills|core skills|projects|key projects|certifications|certificates|achievements|awards|publications|languages|interests|volunteering)\\s*:?$/i;\n\nconst lines = [];\nconst headingLines = new Set();\n\nfunction readParagraph(paragraph) {\n  const text = (paragraph.elements || [])\n    .map((el) => (el.textRun ? el.textRun.content : ''))\n    .join('')\n    .replace(/\\u000b/g, '\\n') // soft line breaks\n    .replace(/\\s+$/g, '');\n  const style = paragraph.paragraphStyle?.namedStyleType || 'NORMAL_TEXT';\n  const isBullet = !!paragraph.bullet;\n  for (const part of text.split('\\n')) {\n    const line = part.trim();\n    if (!line) continue;\n    if (/^HEADING_|^TITLE|^SUBTITLE/.test(style)) headingLines.add(lines.length);\n    lines.push(isBullet ? `- ${line}` : line);\n  }\n}\n\nfunction walk(content) {\n  for (const el of content || []) {\n    if (el.paragraph) readParagraph(el.paragraph);\n    else if (el.table) {\n      for (const row of el.table.tableRows || []) {\n        for (const cell of row.tableCells || []) walk(cell.content);\n      }\n    } else if (el.tableOfContents) walk(el.tableOfContents.content);\n  }\n}\nwalk(doc.body.content);\n\nconst text = lines.join('\\n');\nif (text.length < 300) {\n  throw new Error(`The master resume document \"${doc.title || ''}\" has only ${text.length} characters of text. Add your full resume to it before running the pipeline.`);\n}\n\n// Header = lines before the first section heading (name + contact details), kept verbatim.\nlet firstSection = lines.findIndex((line, i) => i > 0 && (SECTION_WORDS.test(line.replace(/^- /, '')) || (headingLines.has(i) && i > 0 && SECTION_WORDS.test(line))));\nif (firstSection === -1) firstSection = Math.min(3, lines.length);\nconst header = lines.slice(0, Math.min(firstSection, 4)).map((l) => l.replace(/^- /, ''));\n\nreturn [{ json: { text, header, charCount: text.length, lineCount: lines.length, docTitle: doc.title || '' } }];\n"
+      }
+    },
+    {
+      "id": "391599b0-64ad-412c-a43b-c7253030d984",
+      "name": "Prepare Scrape Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Hand the validated config to the scraping sub-workflow.\nreturn [{ json: $('Load Config').first().json }];\n"
+      }
+    },
+    {
+      "id": "ed307ed1-0125-45f6-acd5-15022a8b967b",
+      "name": "Scrape LinkedIn Jobs",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1200,
+        100
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "jaScrapeJobs0001",
+          "mode": "id"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "9edcd882-64f9-4b75-a0fe-d5374fee9d8b",
+      "name": "Read Tracked Job IDs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        100
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Load Config').first().json.google.sheetId + '/values/' + encodeURIComponent('Jobs!A2:A') + '' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jaCredGSheets001",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "executeOnce": true
+    },
+    {
+      "id": "3c6ebc51-874a-4abe-a53e-1304b9106936",
+      "name": "Score & Rank Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Score & Rank Jobs — deterministic, explainable filtering and ranking.\n//  1. Drops jobs already in the tracking sheet (dedupe across runs).\n//  2. Eligibility checks: excluded companies / title keywords, seniority,\n//     required years of experience vs. your experience.\n//  3. Weighted relevance score (0-100) from title match, required and preferred\n//     skills found in the description, recency, and competition.\n//  4. Keeps jobs >= MIN_MATCH_SCORE; the best MAX_RESUMES_PER_RUN get a tailored resume.\n\nconst config = $('Load Config').first().json;\nconst { filters, search } = config;\n\nconst scraped = $('Scrape LinkedIn Jobs').all().map((i) => i.json).filter((j) => j && j.jobId);\nconst sheetValues = $('Read Tracked Job IDs').first().json.values || [];\nconst tracked = new Set(sheetValues.map((row) => String(row[0] || '').trim()).filter(Boolean));\n\nconst ALIASES = {\n  javascript: ['javascript', 'js', 'ecmascript'],\n  typescript: ['typescript', 'ts'],\n  'node.js': ['node.js', 'nodejs', 'node js'],\n  react: ['react', 'react.js', 'reactjs'],\n  postgresql: ['postgresql', 'postgres'],\n  kubernetes: ['kubernetes', 'k8s'],\n  'machine learning': ['machine learning', 'ml'],\n  'large language models': ['large language models', 'llm', 'llms'],\n  llm: ['llm', 'llms', 'large language model', 'large language models'],\n  genai: ['genai', 'generative ai', 'gen ai'],\n  'generative ai': ['generative ai', 'genai', 'gen ai'],\n  'google cloud': ['google cloud', 'gcp'],\n  aws: ['aws', 'amazon web services'],\n  'rest api': ['rest api', 'rest apis', 'restful api', 'restful apis', 'restful'],\n  'ci/cd': ['ci/cd', 'ci cd', 'continuous integration'],\n};\n\nconst escapeRe = (s) => s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n\n/** Parse \"Node.js|node|nodejs\" (custom aliases) or fall back to the built-in alias table. */\nfunction skillSpec(entry) {\n  const parts = entry.split('|').map((p) => p.trim()).filter(Boolean);\n  const label = parts[0];\n  const variants = new Set([label.toLowerCase(), ...parts.slice(1).map((p) => p.toLowerCase())]);\n  for (const alias of ALIASES[label.toLowerCase()] || []) variants.add(alias);\n  return {\n    label,\n    patterns: [...variants].map((v) => new RegExp(`(?<![a-z0-9+#])${escapeRe(v).replace(/\\\\ /g, '[\\\\s-]+')}(?![a-z0-9+#])`, 'i')),\n  };\n}\n\nconst requiredSpecs = filters.requiredSkills.map(skillSpec);\nconst preferredSpecs = filters.preferredSkills.map(skillSpec);\nconst hasSkill = (text, spec) => spec.patterns.some((re) => re.test(text));\n\nconst STOPWORDS = new Set(['and', 'or', 'the', 'a', 'an', 'of', 'for', 'in', 'to', 'with', '-', '/', '&']);\nconst tokens = (s) => s.toLowerCase().split(/[^a-z0-9+#.]+/).filter((t) => t && !STOPWORDS.has(t));\n\nfunction titleRelevance(title) {\n  const lower = title.toLowerCase();\n  let best = 0;\n  for (const kw of search.keywords) {\n    if (lower.includes(kw.toLowerCase())) return 1;\n    const kwTokens = tokens(kw);\n    if (!kwTokens.length) continue;\n    const titleTokens = new Set(tokens(title));\n    const hit = kwTokens.filter((t) => titleTokens.has(t)).length / kwTokens.length;\n    best = Math.max(best, hit);\n  }\n  return best;\n}\n\n/** Highest \"N+ years\" requirement that is explicitly about experience. */\nfunction requiredYears(description) {\n  const re = /(\\d{1,2})\\s*(?:\\+|plus)?\\s*(?:(?:-|–|to)\\s*(\\d{1,2})\\s*)?\\+?\\s*(?:years?|yrs?)\\b([^.\\n]{0,60})/gi;\n  let max = null;\n  let m;\n  while ((m = re.exec(description))) {\n    const tail = m[3].toLowerCase();\n    const before = description.slice(Math.max(0, m.index - 40), m.index).toLowerCase();\n    if (!/experience|exp\\b|working|professional|industry/.test(tail + ' ' + before)) continue;\n    const years = Number(m[1]);\n    if (years > 0 && years <= 30) max = max === null ? years : Math.max(max, years);\n  }\n  return max;\n}\n\nconst SENIORITY = {\n  internship: 'internship',\n  'entry level': 'entry',\n  associate: 'associate',\n  'mid-senior level': 'mid-senior',\n  director: 'director',\n  executive: 'executive',\n};\n\nfunction daysAgo(dateStr) {\n  if (!dateStr) return null;\n  const t = Date.parse(dateStr);\n  if (Number.isNaN(t)) return null;\n  return Math.max(0, (Date.now() - t) / 86400000);\n}\n\nconst stats = {\n  scraped: scraped.length,\n  duplicatesInBatch: 0,\n  alreadyTracked: 0,\n  ineligible: 0,\n  belowThreshold: 0,\n  qualified: 0,\n  selectedForResume: 0,\n  shortlisted: 0,\n  apifyRunId: scraped[0]?.apifyRunId || null,\n};\nconst rejected = [];\nconst qualified = [];\nconst seen = new Set();\n\nfor (const job of scraped) {\n  if (seen.has(job.jobId)) {\n    stats.duplicatesInBatch++;\n    continue;\n  }\n  seen.add(job.jobId);\n  if (tracked.has(job.jobId)) {\n    stats.alreadyTracked++;\n    continue;\n  }\n\n  const text = `${job.title}\\n${job.description}`;\n  const reasons = [];\n  let ineligibleReason = null;\n\n  const company = job.company.toLowerCase();\n  const excludedCompany = filters.excludeCompanies.find((c) => company.includes(c.toLowerCase()));\n  if (excludedCompany) ineligibleReason = `Excluded company (${excludedCompany})`;\n\n  const excludedWord = filters.excludeTitleKeywords.find((w) => new RegExp(`(?<![a-z0-9])${escapeRe(w.toLowerCase())}(?![a-z0-9])`, 'i').test(job.title));\n  if (!ineligibleReason && excludedWord) ineligibleReason = `Title contains excluded keyword \"${excludedWord}\"`;\n\n  const level = SENIORITY[(job.seniority || '').toLowerCase()];\n  if (!ineligibleReason && level && search.experienceLevels.length && !search.experienceLevels.includes(level)) {\n    ineligibleReason = `Seniority \"${job.seniority}\" not in EXPERIENCE_LEVELS`;\n  }\n\n  const minYears = requiredYears(job.description);\n  if (!ineligibleReason && minYears !== null && filters.candidateYears !== null && minYears > filters.candidateYears + filters.yearsTolerance) {\n    ineligibleReason = `Requires ${minYears}+ years of experience (you have ${filters.candidateYears})`;\n  }\n\n  if (ineligibleReason) {\n    stats.ineligible++;\n    rejected.push({ jobId: job.jobId, title: job.title, company: job.company, reason: ineligibleReason });\n    continue;\n  }\n\n  // ---- Weighted score ----\n  const components = [];\n  const titleScore = titleRelevance(job.title);\n  components.push({ name: 'title', max: 30, value: 30 * titleScore });\n\n  const matchedRequired = requiredSpecs.filter((s) => hasSkill(text, s)).map((s) => s.label);\n  const missingRequired = requiredSpecs.filter((s) => !hasSkill(text, s)).map((s) => s.label);\n  // Jobs rarely list every skill you have; 60% coverage of your core skills earns full marks.\n  components.push({ name: 'requiredSkills', max: 35, value: 35 * Math.min(1, matchedRequired.length / Math.max(1, Math.ceil(requiredSpecs.length * 0.6))) });\n\n  const matchedPreferred = preferredSpecs.filter((s) => hasSkill(text, s)).map((s) => s.label);\n  if (preferredSpecs.length) {\n    components.push({ name: 'preferredSkills', max: 15, value: 15 * Math.min(1, matchedPreferred.length / Math.max(1, Math.ceil(preferredSpecs.length * 0.5))) });\n  }\n\n  const age = daysAgo(job.postedAt);\n  const recency = age === null ? 5 : age <= 1 ? 10 : age <= 3 ? 8 : age <= 7 ? 6 : age <= 14 ? 3 : 1;\n  components.push({ name: 'recency', max: 10, value: recency });\n\n  const applicants = job.applicants;\n  const competition = applicants === null ? 3 : applicants < 25 ? 5 : applicants < 100 ? 4 : applicants < 200 ? 2 : 1;\n  components.push({ name: 'competition', max: 5, value: competition });\n\n  if (search.workTypes.length && job.workplace) {\n    components.push({ name: 'workplace', max: 5, value: search.workTypes.includes(job.workplace.toLowerCase().replace('on-site', 'onsite')) ? 5 : 0 });\n  }\n\n  const max = components.reduce((s, c) => s + c.max, 0);\n  const score = Math.round((components.reduce((s, c) => s + c.value, 0) / max) * 100);\n\n  if (titleScore === 1) reasons.push('Title matches your search');\n  if (matchedRequired.length) reasons.push(`Core skills: ${matchedRequired.join(', ')}`);\n  if (matchedPreferred.length) reasons.push(`Bonus skills: ${matchedPreferred.join(', ')}`);\n  if (minYears !== null) reasons.push(`Asks for ${minYears}+ yrs`);\n  if (age !== null && age <= 3) reasons.push('Posted recently');\n  if (job.description.length < 400) reasons.push('Short job description');\n\n  const scoring = {\n    score,\n    breakdown: Object.fromEntries(components.map((c) => [c.name, Math.round(c.value * 10) / 10])),\n    matchedSkills: [...matchedRequired, ...matchedPreferred],\n    missingSkills: missingRequired,\n    requiredYears: minYears,\n    reasons,\n  };\n\n  if (score < filters.minMatchScore) {\n    stats.belowThreshold++;\n    rejected.push({ jobId: job.jobId, title: job.title, company: job.company, reason: `Score ${score} < ${filters.minMatchScore}` });\n    continue;\n  }\n  qualified.push({ job, scoring });\n}\n\nqualified.sort((a, b) => b.scoring.score - a.scoring.score || (Date.parse(b.job.postedAt || 0) || 0) - (Date.parse(a.job.postedAt || 0) || 0));\nconst selected = qualified.map((q, i) => ({ ...q, action: i < filters.maxResumesPerRun ? 'tailor' : 'shortlist' }));\n\nstats.qualified = qualified.length;\nstats.selectedForResume = selected.filter((s) => s.action === 'tailor').length;\nstats.shortlisted = selected.length - stats.selectedForResume;\n\nconsole.log(`[job-automation] ${config.runId}: scored ${stats.scraped} jobs → ${stats.qualified} qualified (${stats.selectedForResume} for resumes); ${stats.alreadyTracked} already tracked, ${stats.ineligible} ineligible, ${stats.belowThreshold} below threshold`);\n\nreturn [{ json: { stats, selected, rejected: rejected.slice(0, 100) } }];\n"
+      }
+    },
+    {
+      "id": "3a8adb46-a722-4b9b-aef9-74aaeb1791c7",
+      "name": "Any Qualified Jobs?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "35dbedb2-96d9-4bc2-a514-931cc6e5f147",
+              "leftValue": "={{ $json.stats.qualified }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "210c9fda-a4da-43bd-af60-be58ded4a376",
+      "name": "Split Selected Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Split Selected Jobs — one item per job, carrying everything the tailoring\n// sub-workflow needs (it can't see this workflow's nodes).\nconst config = $('Load Config').first().json;\nconst master = $('Extract Master Resume').first().json;\n\nreturn $input.first().json.selected.map((entry) => ({\n  json: {\n    action: entry.action,\n    job: entry.job,\n    scoring: entry.scoring,\n    runId: config.runId,\n    candidateName: config.candidateName,\n    llm: config.llm,\n    masterResume: { text: master.text, header: master.header },\n  },\n}));\n"
+      }
+    },
+    {
+      "id": "13d097ab-9195-49f6-a23f-0bb22bb20f97",
+      "name": "Tailor Resume per Job",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2400,
+        0
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "jaTailorResume01",
+          "mode": "id"
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "eb25f5a8-425d-4c8e-a6a3-a4c50d20d435",
+      "name": "Build Sheet Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Build Sheet Rows — one row per processed job, in JOB_HEADERS order.\n// ---- Shared Google Sheets schema (inlined into Code nodes at build time) ----\nconst SHEET_TABS = { jobs: 'Jobs', runs: 'Runs', errors: 'Errors' };\n\nconst JOB_HEADERS = [\n  'Job ID', 'Date Found', 'Title', 'Company', 'Location', 'Workplace', 'Seniority',\n  'Employment Type', 'Posted On', 'Applicants', 'Match Score', 'Status', 'Resume URL',\n  'ATS Score', 'Matched Skills', 'Missing Skills', 'Job URL', 'Apply URL', 'Salary',\n  'Notes', 'Run ID', 'Applied On', 'Follow-up Date',\n];\n\nconst RUN_HEADERS = [\n  'Run ID', 'Started At', 'Finished At', 'Duration (s)', 'Result', 'Jobs Scraped',\n  'Already Tracked', 'Ineligible', 'Below Threshold', 'Qualified', 'Resumes Created',\n  'Resume Failures', 'Shortlisted', 'Apify Run ID', 'LLM', 'n8n Execution ID',\n];\n\nconst ERROR_HEADERS = [\n  'Timestamp', 'Workflow', 'Execution ID', 'Execution URL', 'Failed Node', 'Mode', 'Error Message', 'Details',\n];\n\n// Values offered in the Status dropdown (the pipeline writes the first three).\nconst JOB_STATUSES = [\n  'Resume Ready', 'Shortlisted', 'Resume Failed', 'Applied', 'Interviewing',\n  'Offer', 'Rejected', 'Not Interested',\n];\n\n/** Prevent formula injection: scraped text starting with = + - @ is stored as plain text. */\nfunction sheetSafe(value) {\n  if (value === null || value === undefined) return '';\n  if (typeof value === 'number' || typeof value === 'boolean') return value;\n  const s = String(value).replace(/\\s+/g, ' ').trim().slice(0, 45000);\n  return /^[=+\\-@]/.test(s) ? `'${s}` : s;\n}\n// ---- end shared sheet schema ----\nconst config = $('Load Config').first().json;\nconst today = new Date().toISOString().slice(0, 10);\nconst STATUS = { resume_ready: 'Resume Ready', shortlisted: 'Shortlisted', resume_failed: 'Resume Failed' };\n\n/** Merge skill lists, dropping near-duplicates (\"REST API\" vs \"REST APIs\", case). */\nfunction mergeSkills(...lists) {\n  const seen = new Map();\n  for (const skill of lists.flat()) {\n    const key = String(skill).toLowerCase().replace(/[^a-z0-9+#]/g, '').replace(/s$/, '');\n    if (key && !seen.has(key)) seen.set(key, skill);\n  }\n  return [...seen.values()].join(', ');\n}\n\nconst rows = $input.all().map(({ json: r }) => {\n  const job = r.job || {};\n  const scoring = r.scoring || {};\n  const resume = r.resume || {};\n  const notes = r.status === 'resume_failed'\n    ? `Resume generation failed at ${r.stage || 'unknown step'}: ${r.error}`\n    : [(scoring.reasons || []).join('; '), resume.coverNote ? `Cover note: ${resume.coverNote}` : ''].filter(Boolean).join(' | ');\n\n  const byHeader = {\n    'Job ID': job.jobId,\n    'Date Found': today,\n    Title: job.title,\n    Company: job.company,\n    Location: job.location,\n    Workplace: job.workplace,\n    Seniority: job.seniority,\n    'Employment Type': job.employmentType,\n    'Posted On': job.postedAt,\n    Applicants: job.applicants ?? '',\n    'Match Score': scoring.score ?? '',\n    Status: STATUS[r.status] || 'Resume Failed',\n    'Resume URL': resume.docUrl || '',\n    'ATS Score': resume.atsScore ?? '',\n    'Matched Skills': mergeSkills(scoring.matchedSkills || [], resume.matchedKeywords || []),\n    // Requirements of the job you don't have (from the AI job analysis; empty until a resume is tailored).\n    'Missing Skills': mergeSkills(resume.missingKeywords || []),\n    'Job URL': job.link,\n    'Apply URL': job.applyUrl,\n    Salary: job.salary,\n    Notes: notes,\n    'Run ID': config.runId,\n    'Applied On': '',\n    'Follow-up Date': '',\n  };\n  return JOB_HEADERS.map((h) => sheetSafe(byHeader[h]));\n});\n\nconst counts = $input.all().reduce((acc, { json }) => ({ ...acc, [json.status]: (acc[json.status] || 0) + 1 }), {});\nreturn [{ json: { values: rows, counts } }];\n"
+      }
+    },
+    {
+      "id": "663f8606-82de-4779-a399-1b16e621e2db",
+      "name": "Append Jobs to Sheet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2880,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Load Config').first().json.google.sheetId + '/values/' + encodeURIComponent('Jobs!A1') + ':append' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "valueInputOption",
+              "value": "USER_ENTERED"
+            },
+            {
+              "name": "insertDataOption",
+              "value": "INSERT_ROWS"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ values: $json.values }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jaCredGSheets001",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "e51e19ec-a794-417b-a722-759a4a747a4f",
+      "name": "Run Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3120,
+        120
+      ],
+      "parameters": {
+        "jsCode": "// Run Summary — one monitoring row per pipeline run for the \"Runs\" tab.\n// ---- Shared Google Sheets schema (inlined into Code nodes at build time) ----\nconst SHEET_TABS = { jobs: 'Jobs', runs: 'Runs', errors: 'Errors' };\n\nconst JOB_HEADERS = [\n  'Job ID', 'Date Found', 'Title', 'Company', 'Location', 'Workplace', 'Seniority',\n  'Employment Type', 'Posted On', 'Applicants', 'Match Score', 'Status', 'Resume URL',\n  'ATS Score', 'Matched Skills', 'Missing Skills', 'Job URL', 'Apply URL', 'Salary',\n  'Notes', 'Run ID', 'Applied On', 'Follow-up Date',\n];\n\nconst RUN_HEADERS = [\n  'Run ID', 'Started At', 'Finished At', 'Duration (s)', 'Result', 'Jobs Scraped',\n  'Already Tracked', 'Ineligible', 'Below Threshold', 'Qualified', 'Resumes Created',\n  'Resume Failures', 'Shortlisted', 'Apify Run ID', 'LLM', 'n8n Execution ID',\n];\n\nconst ERROR_HEADERS = [\n  'Timestamp', 'Workflow', 'Execution ID', 'Execution URL', 'Failed Node', 'Mode', 'Error Message', 'Details',\n];\n\n// Values offered in the Status dropdown (the pipeline writes the first three).\nconst JOB_STATUSES = [\n  'Resume Ready', 'Shortlisted', 'Resume Failed', 'Applied', 'Interviewing',\n  'Offer', 'Rejected', 'Not Interested',\n];\n\n/** Prevent formula injection: scraped text starting with = + - @ is stored as plain text. */\nfunction sheetSafe(value) {\n  if (value === null || value === undefined) return '';\n  if (typeof value === 'number' || typeof value === 'boolean') return value;\n  const s = String(value).replace(/\\s+/g, ' ').trim().slice(0, 45000);\n  return /^[=+\\-@]/.test(s) ? `'${s}` : s;\n}\n// ---- end shared sheet schema ----\nconst config = $('Load Config').first().json;\nconst { stats } = $('Score & Rank Jobs').first().json;\nconst counts = $('Build Sheet Rows').isExecuted ? $('Build Sheet Rows').first().json.counts : {};\n\nconst created = counts.resume_ready || 0;\nconst failed = counts.resume_failed || 0;\nconst finishedAt = new Date().toISOString();\nconst durationSec = Math.round((Date.parse(finishedAt) - Date.parse(config.startedAt)) / 1000);\nconst result = stats.qualified === 0 ? 'No new matching jobs' : failed ? `Completed with ${failed} resume failure(s)` : 'Success';\n\nconst summary = {\n  'Run ID': config.runId,\n  'Started At': config.startedAt,\n  'Finished At': finishedAt,\n  'Duration (s)': durationSec,\n  Result: result,\n  'Jobs Scraped': stats.scraped,\n  'Already Tracked': stats.alreadyTracked,\n  Ineligible: stats.ineligible,\n  'Below Threshold': stats.belowThreshold,\n  Qualified: stats.qualified,\n  'Resumes Created': created,\n  'Resume Failures': failed,\n  Shortlisted: counts.shortlisted || 0,\n  'Apify Run ID': stats.apifyRunId || '',\n  LLM: `${config.llm.provider}/${config.llm.model}`,\n  'n8n Execution ID': config.executionId,\n};\n\nconsole.log(`[job-automation] ${config.runId} finished in ${durationSec}s: ${result}; ${created} resume(s), ${failed} failure(s)`);\nreturn [{ json: { summary, values: [RUN_HEADERS.map((h) => sheetSafe(summary[h]))] } }];\n"
+      }
+    },
+    {
+      "id": "62f98d23-05b2-4e8d-a605-1445f02d2237",
+      "name": "Log Run to Sheet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3360,
+        120
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Load Config').first().json.google.sheetId + '/values/' + encodeURIComponent('Runs!A1') + ':append' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "valueInputOption",
+              "value": "USER_ENTERED"
+            },
+            {
+              "name": "insertDataOption",
+              "value": "INSERT_ROWS"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ values: $json.values }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jaCredGSheets001",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "Every Weekday 09:00": {
+      "main": [
+        [
+          {
+            "node": "Load Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Manually": {
+      "main": [
+        [
+          {
+            "node": "Load Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Config": {
+      "main": [
+        [
+          {
+            "node": "Get Master Resume",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Master Resume": {
+      "main": [
+        [
+          {
+            "node": "Extract Master Resume",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Master Resume": {
+      "main": [
+        [
+          {
+            "node": "Prepare Scrape Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Scrape Input": {
+      "main": [
+        [
+          {
+            "node": "Scrape LinkedIn Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Scrape LinkedIn Jobs": {
+      "main": [
+        [
+          {
+            "node": "Read Tracked Job IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Tracked Job IDs": {
+      "main": [
+        [
+          {
+            "node": "Score & Rank Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score & Rank Jobs": {
+      "main": [
+        [
+          {
+            "node": "Any Qualified Jobs?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Qualified Jobs?": {
+      "main": [
+        [
+          {
+            "node": "Split Selected Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Run Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Selected Jobs": {
+      "main": [
+        [
+          {
+            "node": "Tailor Resume per Job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tailor Resume per Job": {
+      "main": [
+        [
+          {
+            "node": "Build Sheet Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Sheet Rows": {
+      "main": [
+        [
+          {
+            "node": "Append Jobs to Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Jobs to Sheet": {
+      "main": [
+        [
+          {
+            "node": "Run Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Summary": {
+      "main": [
+        [
+          {
+            "node": "Log Run to Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "jaErrorHandler01",
+    "timezone": "DEFAULT",
+    "executionTimeout": 7200
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Scrapes LinkedIn jobs via Apify, filters and ranks them, tailors resumes with an LLM into Google Docs, and tracks everything in Google Sheets.",
+    "author": "Parth Somani"
+  },
+  "tags": []
+}

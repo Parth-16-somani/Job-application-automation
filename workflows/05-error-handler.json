@@ -1,0 +1,115 @@
+{
+  "id": "jaErrorHandler01",
+  "name": "05 · Error Handler (Monitoring)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "fbe76dd2-1718-457d-a26b-8277e40274d1",
+      "name": "On Workflow Error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "ef58678c-fabb-4c8d-ac54-09ebe6d2138b",
+      "name": "Format Error Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Format Error Report — turns n8n's Error Trigger payload into an \"Errors\" tab row\n// and a log line. Runs whenever a workflow that uses this error workflow fails.\n// ---- Shared Google Sheets schema (inlined into Code nodes at build time) ----\nconst SHEET_TABS = { jobs: 'Jobs', runs: 'Runs', errors: 'Errors' };\n\nconst JOB_HEADERS = [\n  'Job ID', 'Date Found', 'Title', 'Company', 'Location', 'Workplace', 'Seniority',\n  'Employment Type', 'Posted On', 'Applicants', 'Match Score', 'Status', 'Resume URL',\n  'ATS Score', 'Matched Skills', 'Missing Skills', 'Job URL', 'Apply URL', 'Salary',\n  'Notes', 'Run ID', 'Applied On', 'Follow-up Date',\n];\n\nconst RUN_HEADERS = [\n  'Run ID', 'Started At', 'Finished At', 'Duration (s)', 'Result', 'Jobs Scraped',\n  'Already Tracked', 'Ineligible', 'Below Threshold', 'Qualified', 'Resumes Created',\n  'Resume Failures', 'Shortlisted', 'Apify Run ID', 'LLM', 'n8n Execution ID',\n];\n\nconst ERROR_HEADERS = [\n  'Timestamp', 'Workflow', 'Execution ID', 'Execution URL', 'Failed Node', 'Mode', 'Error Message', 'Details',\n];\n\n// Values offered in the Status dropdown (the pipeline writes the first three).\nconst JOB_STATUSES = [\n  'Resume Ready', 'Shortlisted', 'Resume Failed', 'Applied', 'Interviewing',\n  'Offer', 'Rejected', 'Not Interested',\n];\n\n/** Prevent formula injection: scraped text starting with = + - @ is stored as plain text. */\nfunction sheetSafe(value) {\n  if (value === null || value === undefined) return '';\n  if (typeof value === 'number' || typeof value === 'boolean') return value;\n  const s = String(value).replace(/\\s+/g, ' ').trim().slice(0, 45000);\n  return /^[=+\\-@]/.test(s) ? `'${s}` : s;\n}\n// ---- end shared sheet schema ----\nconst { execution = {}, workflow = {}, trigger } = $input.first().json;\nconst err = execution.error || trigger?.error || {};\nconst message = String(err.message || 'Unknown error').slice(0, 2000);\nconst details = String(err.description || err.stack || '').split('\\n').slice(0, 6).join(' | ').slice(0, 2000);\n\nconst row = {\n  Timestamp: new Date().toISOString(),\n  Workflow: workflow.name || workflow.id || 'unknown',\n  'Execution ID': execution.id || '',\n  'Execution URL': execution.url || '',\n  'Failed Node': execution.lastNodeExecuted || trigger?.error?.node?.name || '',\n  Mode: execution.mode || trigger?.mode || '',\n  'Error Message': message,\n  Details: details,\n};\n\nconsole.error(`[job-automation] WORKFLOW FAILED: ${row.Workflow} (execution ${row['Execution ID']}) at \"${row['Failed Node']}\": ${message}`);\n\n// ---- Shared settings reader (inlined at build time) ----\n// Settings come from environment variables ($env). Where $env is blocked\n// (n8n Cloud, N8N_BLOCK_ENV_ACCESS_IN_NODE=true) n8n Variables ($vars) are used instead.\nfunction readSettings() {\n  let fromEnv = {};\n  try { fromEnv = $env || {}; } catch (e) { fromEnv = {}; }\n  let fromVars = {};\n  try { fromVars = typeof $vars !== 'undefined' && $vars ? $vars : {}; } catch (e) { fromVars = {}; }\n  return { ...fromVars, ...fromEnv };\n}\n// ---- end settings reader ----\nconst sheetId = String(readSettings().GOOGLE_SHEET_ID || '').trim();\nreturn [{ json: { sheetId, report: row, values: [ERROR_HEADERS.map((h) => sheetSafe(row[h]))] } }];\n"
+      }
+    },
+    {
+      "id": "07d2102b-927f-460e-acd5-7ef49ff62213",
+      "name": "Append to Errors Tab",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $json.sheetId + '/values/' + encodeURIComponent('Errors!A1') + ':append' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "valueInputOption",
+              "value": "RAW"
+            },
+            {
+              "name": "insertDataOption",
+              "value": "INSERT_ROWS"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ values: $json.values }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jaCredGSheets001",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "On Workflow Error": {
+      "main": [
+        [
+          {
+            "node": "Format Error Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Error Report": {
+      "main": [
+        [
+          {
+            "node": "Append to Errors Tab",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Error workflow for the pipeline: logs every failed execution to the Errors tab of the tracking sheet and to the n8n logs.",
+    "author": "Parth Somani"
+  },
+  "tags": []
+}

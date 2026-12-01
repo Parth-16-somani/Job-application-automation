@@ -1,0 +1,308 @@
+{
+  "id": "jaScrapeJobs0001",
+  "name": "02 · Scrape LinkedIn Jobs (Apify)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "859ea9f8-f500-4ec4-a1b6-a65f16b1b689",
+      "name": "When Called by Pipeline",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "5e08c522-b580-4692-a516-3014632858cb",
+      "name": "Build Apify Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Build Apify Input — turns the search config into LinkedIn job-search URLs and\n// the actor input. One URL per keyword × location, with LinkedIn's own filters:\n//   f_TPR = time posted, f_E = experience level, f_WT = workplace type, sortBy=DD (newest).\nconst config = $input.first().json;\nconst { search, apify } = config;\nif (!search || !apify) throw new Error('Scrape sub-workflow expects the pipeline config as input');\n\nconst urls = [];\nfor (const keyword of search.keywords) {\n  for (const location of search.locations) {\n    const url = new URL('https://www.linkedin.com/jobs/search/');\n    url.searchParams.set('keywords', keyword);\n    url.searchParams.set('location', location);\n    if (search.datePostedParam) url.searchParams.set('f_TPR', search.datePostedParam);\n    if (search.experienceParam) url.searchParams.set('f_E', search.experienceParam);\n    if (search.workTypeParam) url.searchParams.set('f_WT', search.workTypeParam);\n    url.searchParams.set('sortBy', 'DD');\n    urls.push(url.toString());\n  }\n}\n\nconst input = {\n  urls,\n  scrapeCompany: false,\n  limitPerSource: search.maxJobsPerSearch,\n  ...apify.inputOverrides,\n};\n\nreturn [{\n  json: {\n    actorId: apify.actorId,\n    input,\n    maxPolls: Math.max(1, Math.ceil(apify.maxWaitSeconds / 60)),\n    searchCount: urls.length,\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "65f79778-8ca3-4f66-a812-0043081ca216",
+      "name": "Start Apify Run",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.apify.com/v2/acts/' + $json.actorId + '/runs' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.input) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jaCredApify00001",
+          "name": "Apify API Token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "7f693ef8-1df9-4c4c-ac73-8e21cc604511",
+      "name": "Wait for Run (long poll)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        100
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://api.apify.com/v2/actor-runs/' + ($json.runId || $json.data.id) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "waitForFinish",
+              "value": "60"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 90000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jaCredApify00001",
+          "name": "Apify API Token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "47688ca2-b87a-46f0-a3e6-499c72a2ee5b",
+      "name": "Check Run Status",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Check Run Status — evaluates the Apify run after each long-poll (waitForFinish=60).\n// Loops until SUCCEEDED, fails fast on FAILED/ABORTED/TIMED-OUT, and gives up\n// after APIFY_MAX_WAIT_SECONDS.\nconst run = $input.first().json.data;\nif (!run || !run.id) {\n  throw new Error(`Unexpected response from the Apify API (no run data): ${JSON.stringify($input.first().json).slice(0, 300)}`);\n}\n\nconst { maxPolls } = $('Build Apify Input').first().json;\nconst poll = $runIndex + 1;\nconst consoleUrl = `https://console.apify.com/view/runs/${run.id}`;\n\nif (['FAILED', 'ABORTED', 'ABORTING', 'TIMED-OUT', 'TIMING-OUT'].includes(run.status)) {\n  throw new Error(`Apify run ${run.id} ended with status ${run.status}${run.statusMessage ? ` (${run.statusMessage})` : ''}. Details: ${consoleUrl}`);\n}\n\nif (run.status === 'SUCCEEDED') {\n  console.log(`[job-automation] Apify run ${run.id} succeeded after ${poll} poll(s)`);\n  return [{\n    json: {\n      done: true,\n      runId: run.id,\n      datasetId: run.defaultDatasetId,\n      polls: poll,\n      usageTotalUsd: run.usageTotalUsd ?? null,\n    },\n  }];\n}\n\nif (poll >= maxPolls) {\n  throw new Error(`Apify run ${run.id} is still ${run.status} after ${poll} minute(s). Increase APIFY_MAX_WAIT_SECONDS or lower MAX_JOBS_PER_SEARCH. Details: ${consoleUrl}`);\n}\n\nreturn [{ json: { done: false, runId: run.id, status: run.status, polls: poll } }];\n"
+      }
+    },
+    {
+      "id": "94491a99-8ca5-46ce-a385-ccad71195563",
+      "name": "Run Finished?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "7c7796cb-b6b1-4bda-ab44-1c426f1d8832",
+              "leftValue": "={{ $json.done }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "1862cbc8-637f-4e40-a8cf-596f74eb27cf",
+      "name": "Download Dataset Items",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://api.apify.com/v2/datasets/' + $json.datasetId + '/items' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "clean",
+              "value": "true"
+            },
+            {
+              "name": "format",
+              "value": "json"
+            },
+            {
+              "name": "limit",
+              "value": "5000"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jaCredApify00001",
+          "name": "Apify API Token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "11fcb08b-9652-440f-a1e7-53991fb5d270",
+      "name": "Normalize Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Normalize Jobs — maps the actor's dataset items onto one stable job shape.\n// Tolerates field-name differences between LinkedIn actors, validates required\n// fields, and de-duplicates within the run.\nconst run = $('Check Run Status').last().json;\n\nconst get = (obj, keys) => {\n  for (const key of keys) {\n    const value = key.split('.').reduce((acc, part) => (acc == null ? undefined : acc[part]), obj);\n    if (value !== undefined && value !== null && value !== '') return value;\n  }\n  return null;\n};\n\nconst stripHtml = (html) =>\n  String(html)\n    .replace(/<(br|\\/p|\\/li|\\/h\\d)\\s*\\/?>/gi, '\\n')\n    .replace(/<li[^>]*>/gi, '- ')\n    .replace(/<[^>]+>/g, '')\n    .replace(/&nbsp;/g, ' ')\n    .replace(/&amp;/g, '&')\n    .replace(/&lt;/g, '<')\n    .replace(/&gt;/g, '>')\n    .replace(/&#39;|&apos;/g, \"'\")\n    .replace(/&quot;/g, '\"');\n\nconst cleanText = (text) =>\n  String(text || '')\n    .replace(/\\r/g, '')\n    .replace(/[ \\t]+/g, ' ')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim()\n    .slice(0, 15000);\n\nfunction toIsoDate(value) {\n  if (value === null || value === undefined || value === '') return '';\n  const t = typeof value === 'number' ? value : Date.parse(value);\n  return Number.isNaN(t) ? '' : new Date(t).toISOString().slice(0, 10);\n}\n\nfunction workplace(raw) {\n  const types = get(raw, ['workplaceTypes', 'workType', 'workplaceType']);\n  const s = (Array.isArray(types) ? types.join(' ') : String(types || '')).toLowerCase();\n  if (s.includes('remote')) return 'Remote';\n  if (s.includes('hybrid')) return 'Hybrid';\n  if (s.includes('on-site') || s.includes('onsite') || s.includes('on site')) return 'On-site';\n  if (raw.workRemoteAllowed === true) return 'Remote';\n  return '';\n}\n\nfunction applicants(raw) {\n  const v = get(raw, ['applicantsCount', 'applicants', 'numApplicants']);\n  if (v === null) return null;\n  const n = parseInt(String(v).replace(/[^\\d]/g, ''), 10);\n  return Number.isFinite(n) ? n : null;\n}\n\nconst jobs = [];\nconst seen = new Set();\nconst skipped = { empty: 0, missingFields: 0, duplicate: 0 };\n\nfor (const { json: raw } of $input.all()) {\n  if (!raw || Object.keys(raw).length === 0) {\n    skipped.empty++;\n    continue;\n  }\n  const link = get(raw, ['link', 'jobUrl', 'url', 'job_url']);\n  const jobId = String(get(raw, ['id', 'jobId', 'job_id']) ?? (String(link || '').match(/(\\d{8,})/)?.[1] || ''));\n  const title = cleanText(get(raw, ['title', 'jobTitle', 'position']));\n  const company = cleanText(get(raw, ['companyName', 'company', 'company.name']));\n  const description = cleanText(get(raw, ['descriptionText', 'description', 'jobDescription']) || stripHtml(get(raw, ['descriptionHtml']) || ''));\n\n  if (!jobId || !link || !title || !company || description.length < 80) {\n    skipped.missingFields++;\n    continue;\n  }\n  if (seen.has(jobId)) {\n    skipped.duplicate++;\n    continue;\n  }\n  seen.add(jobId);\n\n  const salary = get(raw, ['salaryInfo', 'salary']);\n  jobs.push({\n    jobId,\n    title,\n    company,\n    location: cleanText(get(raw, ['location', 'jobLocation'])) || '',\n    link: String(link).split('?')[0],\n    applyUrl: get(raw, ['applyUrl', 'applyMethod.companyApplyUrl', 'apply_url']) || String(link).split('?')[0],\n    description,\n    postedAt: toIsoDate(get(raw, ['postedAt', 'postedAtTimestamp', 'publishedAt', 'listedAt'])),\n    seniority: cleanText(get(raw, ['seniorityLevel', 'seniority', 'experienceLevel'])) || '',\n    employmentType: cleanText(get(raw, ['employmentType', 'contractType'])) || '',\n    workplace: workplace(raw),\n    applicants: applicants(raw),\n    salary: Array.isArray(salary) ? salary.join(' - ') : salary ? String(salary) : '',\n    industries: cleanText(get(raw, ['industries', 'industry'])) || '',\n    source: 'LinkedIn',\n    apifyRunId: run.runId,\n    scrapedAt: new Date().toISOString(),\n  });\n}\n\nconsole.log(`[job-automation] Apify run ${run.runId}: ${jobs.length} valid job(s); skipped ${skipped.missingFields} incomplete, ${skipped.duplicate} duplicate, ${skipped.empty} empty`);\nreturn jobs.map((job) => ({ json: job }));\n"
+      }
+    }
+  ],
+  "connections": {
+    "When Called by Pipeline": {
+      "main": [
+        [
+          {
+            "node": "Build Apify Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Apify Input": {
+      "main": [
+        [
+          {
+            "node": "Start Apify Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start Apify Run": {
+      "main": [
+        [
+          {
+            "node": "Wait for Run (long poll)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for Run (long poll)": {
+      "main": [
+        [
+          {
+            "node": "Check Run Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Run Status": {
+      "main": [
+        [
+          {
+            "node": "Run Finished?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Finished?": {
+      "main": [
+        [
+          {
+            "node": "Download Dataset Items",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait for Run (long poll)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Dataset Items": {
+      "main": [
+        [
+          {
+            "node": "Normalize Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "jaErrorHandler01"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Starts the Apify LinkedIn jobs actor, long-polls the run until it finishes, downloads the dataset and normalizes the jobs.",
+    "author": "Parth Somani"
+  },
+  "tags": []
+}

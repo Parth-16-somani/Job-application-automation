@@ -1,0 +1,16 @@
+{
+  "name": "ai-job-application-automation",
+  "version": "1.0.0",
+  "description": "AI-powered job application automation on n8n: LinkedIn scraping via Apify, LLM resume tailoring (OpenAI/Gemini) into Google Docs, and job tracking in Google Sheets.",
+  "author": "Parth Somani",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build-workflows.mjs",
+    "test": "node scripts/build-workflows.mjs && node --test tests/*.test.mjs"
+  }
+}

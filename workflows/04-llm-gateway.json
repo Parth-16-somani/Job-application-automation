@@ -1,0 +1,219 @@
+{
+  "id": "jaLlmGateway0001",
+  "name": "04 · LLM Gateway (OpenAI / Gemini)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "8a959b65-d6ed-4346-aeb8-0f0c01f5b69f",
+      "name": "When Called by Pipeline",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "eec1f985-2805-479e-aa7b-0c5274bb3822",
+      "name": "Prepare LLM Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Prepare LLM Request — validates the request and builds the provider-specific body.\n// Both providers are asked for structured JSON that must match a JSON Schema:\n//   OpenAI: Responses API with text.format = json_schema (strict)\n//   Gemini: generateContent with responseMimeType=application/json + responseJsonSchema\nconst req = $input.first().json;\n\nconst problems = [];\nif (!['openai', 'gemini'].includes(req.provider)) problems.push(`provider must be \"openai\" or \"gemini\" (got \"${req.provider}\")`);\nif (!req.model || !/^[\\w.:-]+$/.test(req.model)) problems.push('model is missing or invalid');\nfor (const field of ['task', 'system', 'user', 'schemaName']) {\n  if (typeof req[field] !== 'string' || !req[field].trim()) problems.push(`${field} is required`);\n}\nif (!req.schema || req.schema.type !== 'object') problems.push('schema must be a JSON Schema object');\nif (req.user && req.user.length > 200000) problems.push('prompt is too long (over 200,000 characters)');\nif (problems.length) throw new Error(`Invalid LLM request: ${problems.join('; ')}`);\n\nconst maxOutputTokens = req.maxOutputTokens || 8000;\nconst out = {\n  task: req.task,\n  provider: req.provider,\n  model: req.model,\n  startedAt: Date.now(),\n};\n\nif (req.provider === 'openai') {\n  out.openaiBody = {\n    model: req.model,\n    input: [\n      { role: 'system', content: req.system },\n      { role: 'user', content: req.user },\n    ],\n    text: { format: { type: 'json_schema', name: req.schemaName, schema: req.schema, strict: true } },\n    max_output_tokens: maxOutputTokens,\n    store: false,\n  };\n  if (req.reasoningEffort) out.openaiBody.reasoning = { effort: req.reasoningEffort };\n} else {\n  out.geminiBody = {\n    systemInstruction: { parts: [{ text: req.system }] },\n    contents: [{ role: 'user', parts: [{ text: req.user }] }],\n    generationConfig: {\n      responseMimeType: 'application/json',\n      responseJsonSchema: req.schema,\n      maxOutputTokens,\n      temperature: 0.3,\n    },\n  };\n}\n\nreturn [{ json: out }];\n"
+      }
+    },
+    {
+      "id": "788f2ba6-d91b-45d5-a984-61ffde048719",
+      "name": "Use OpenAI?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        480,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "b1dedbe4-66fd-4627-a5c5-d0b5f65e3ea1",
+              "leftValue": "={{ $json.provider }}",
+              "rightValue": "openai",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "0ea480cb-bff6-4aae-a39e-293058013227",
+      "name": "OpenAI Responses API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/responses",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.openaiBody) }}",
+        "options": {
+          "timeout": 240000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jaCredOpenAI0001",
+          "name": "OpenAI API Key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "e938d695-b212-4819-a3fd-986be3c8398d",
+      "name": "Gemini generateContent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://generativelanguage.googleapis.com/v1beta/models/' + $json.model + ':generateContent' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.geminiBody) }}",
+        "options": {
+          "timeout": 240000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jaCredGemini0001",
+          "name": "Gemini API Key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "c7586180-8cfb-46b9-a24f-c8970173ec2b",
+      "name": "Parse LLM Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Parse LLM Response — extracts and parses the JSON answer from either provider,\n// turning refusals, truncation and safety blocks into clear errors.\nconst req = $('Prepare LLM Request').first().json;\nconst res = $input.first().json;\nlet text = '';\nlet usage = { inputTokens: null, outputTokens: null };\nlet model = req.model;\n\nif (req.provider === 'openai') {\n  if (res.error) throw new Error(`OpenAI error: ${res.error.message || JSON.stringify(res.error)}`);\n  if (res.status && res.status !== 'completed') {\n    const why = res.incomplete_details?.reason || res.status;\n    throw new Error(`OpenAI response was ${res.status} (${why}). ${why === 'max_output_tokens' ? 'Increase LLM_MAX_OUTPUT_TOKENS.' : ''}`.trim());\n  }\n  for (const item of res.output || []) {\n    if (item.type !== 'message') continue;\n    for (const part of item.content || []) {\n      if (part.type === 'refusal') throw new Error(`OpenAI refused the request: ${part.refusal}`);\n      if (part.type === 'output_text') text += part.text;\n    }\n  }\n  usage = { inputTokens: res.usage?.input_tokens ?? null, outputTokens: res.usage?.output_tokens ?? null };\n  model = res.model || model;\n} else {\n  if (res.error) throw new Error(`Gemini error: ${res.error.message || JSON.stringify(res.error)}`);\n  const candidate = res.candidates?.[0];\n  if (!candidate) {\n    throw new Error(`Gemini returned no candidates${res.promptFeedback?.blockReason ? ` (blocked: ${res.promptFeedback.blockReason})` : ''}`);\n  }\n  if (candidate.finishReason && candidate.finishReason !== 'STOP') {\n    throw new Error(`Gemini stopped early (finishReason=${candidate.finishReason}). ${candidate.finishReason === 'MAX_TOKENS' ? 'Increase LLM_MAX_OUTPUT_TOKENS.' : ''}`.trim());\n  }\n  text = (candidate.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('');\n  usage = { inputTokens: res.usageMetadata?.promptTokenCount ?? null, outputTokens: res.usageMetadata?.candidatesTokenCount ?? null };\n  model = res.modelVersion || model;\n}\n\ntext = text.trim().replace(/^```(?:json)?\\s*/i, '').replace(/```$/, '').trim();\nif (!text) throw new Error(`${req.provider} returned an empty answer for task \"${req.task}\"`);\n\nlet data;\ntry {\n  data = JSON.parse(text);\n} catch (e) {\n  throw new Error(`${req.provider} returned invalid JSON for task \"${req.task}\": ${e.message}. Start of answer: ${text.slice(0, 200)}`);\n}\n\nconst latencyMs = Date.now() - req.startedAt;\nconsole.log(`[job-automation] LLM ${req.task} via ${req.provider}/${model}: ${latencyMs} ms, ${usage.inputTokens ?? '?'} in / ${usage.outputTokens ?? '?'} out tokens`);\nreturn [{ json: { ok: true, task: req.task, provider: req.provider, model, data, usage, latencyMs } }];\n"
+      }
+    }
+  ],
+  "connections": {
+    "When Called by Pipeline": {
+      "main": [
+        [
+          {
+            "node": "Prepare LLM Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare LLM Request": {
+      "main": [
+        [
+          {
+            "node": "Use OpenAI?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Use OpenAI?": {
+      "main": [
+        [
+          {
+            "node": "OpenAI Responses API",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gemini generateContent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Responses API": {
+      "main": [
+        [
+          {
+            "node": "Parse LLM Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini generateContent": {
+      "main": [
+        [
+          {
+            "node": "Parse LLM Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Provider-agnostic structured-output call: OpenAI Responses API or Gemini generateContent, with retries and JSON validation.",
+    "author": "Parth Somani"
+  },
+  "tags": []
+}
